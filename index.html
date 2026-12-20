@@ -30,7 +30,7 @@
 </head>
 <body>
   <h1>Model Studio</h1>
-  <p>Step 7: darker walls and download.</p>
+  <p>Step 7b: darker walls and fixed downloads.</p>
 
   <div class="box">
     <p><b>Choose a PDF, PNG or JPG floor plan:</b></p>
@@ -238,7 +238,7 @@
       for (i = 0; i < wallList.length; i++) {
         c = { x: wallList[i].x1, y: wallList[i].y1 };
         d = dist(p, c);
-        if (d <= bestD) { best = c; bestD = d; } 
+        if (d <= bestD) { best = c; bestD = d; }
         c = { x: wallList[i].x2, y: wallList[i].y2 };
         d = dist(p, c);
         if (d <= bestD) { best = c; bestD = d; }
@@ -601,10 +601,12 @@
         var exporter = new THREE.GLTFExporter();
         exporter.parse(wallsForExport(), function (res) {
           if (res instanceof ArrayBuffer) {
-            saveBlob(new Blob([res], { type: "model/gltf-binary" }), exportName("glb"));
+            saveBlob(new Blob([res], { type: "application/octet-stream" }), exportName("glb"));
           } else {
             saveBlob(new Blob([JSON.stringify(res)], { type: "model/gltf+json" }), exportName("gltf"));
           }
+        }, function (e) {
+          showError("Could not make the GLB file: " + (e && e.message ? e.message : e));
         }, { binary: true });
       } catch (e) {
         showError("Could not make the GLB file: " + e.message);
@@ -619,7 +621,7 @@
       }
       try {
         var text = new THREE.OBJExporter().parse(wallsForExport());
-        saveBlob(new Blob([text], { type: "text/plain" }), exportName("obj"));
+        saveBlob(new Blob([text], { type: "application/octet-stream" }), exportName("obj"));
       } catch (e) {
         showError("Could not make the OBJ file: " + e.message);
       }

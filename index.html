@@ -21,12 +21,14 @@
   #inner { position: relative; display: inline-block; }
   #view { display: block; background: #fff; }
   #over { position: absolute; left: 0; top: 0; touch-action: manipulation; }
+  #wallInfo { font-size: 17px; font-weight: bold; color: #1d4ed8; }
+  .row { margin-top: 6px; font-size: 17px; }
   .hidden { display: none; }
 </style>
 </head>
 <body>
   <h1>Model Studio</h1>
-  <p>Step 4: zoom, set the scale, and measure.</p>
+  <p>Step 5: draw the walls.</p>
 
   <div class="box">
     <p><b>Choose a PDF, PNG or JPG floor plan:</b></p>
@@ -47,6 +49,17 @@
       <button id="bScale">Set scale</button>
       <button id="bMeasure">Measure</button>
     </div>
+    <div>
+      <button id="bWall">Draw walls</button>
+      <button id="bEnd">End chain</button>
+      <button id="bUndo">Undo</button>
+      <button id="bClear">Clear walls</button>
+    </div>
+    <div class="row">
+      <label>Wall thickness (m): <input type="number" id="wallThick" value="0.2" step="0.01" inputmode="decimal"></label>
+      <label style="margin-left:12px"><input type="checkbox" id="ortho" checked> Snap to straight lines</label>
+    </div>
+    <p id="wallInfo">Walls: 0</p>
 
     <p id="hint"></p>
     <p id="scaleInfo">Scale not set yet.</p>
@@ -87,6 +100,10 @@
     var octx = over.getContext("2d");
     var bScale = document.getElementById("bScale");
     var bMeasure = document.getElementById("bMeasure");
+    var bWall = document.getElementById("bWall");
+    var wallThick = document.getElementById("wallThick");
+    var orthoBox = document.getElementById("ortho");
+    var wallInfo = document.getElementById("wallInfo");
 
     var MAX_SIZE = 2400;
     var pdfDoc = null;
@@ -98,6 +115,8 @@
     var pendingPx = 0;
     var hasDrawing = false;
     var fileName = "";
+    var walls = [];
+    var chainStart = null;
 
     function showError(t) { err.textContent = t; }
     function clearError() { err.textContent = ""; }
@@ -131,9 +150,35 @@
     }
 
     // ---------- tools ----------
+    function thicknessPx() {
+      var t = parseFloat(String(wallThick.value).replace(",", "."));
+      if (!(t > 0) || mmPerPx === null) { return 4; }
+      return Math.max(2, t * 1000 / mmPerPx);
+    }
     function redrawOverlay() {
       octx.clearRect(0, 0, over.width, over.height);
       var r = Math.max(6, over.width / 120);
+      var i;
+      if (walls.length > 0) {
+        octx.lineCap = "butt";
+        octx.lineWidth = thicknessPx();
+        octx.strokeStyle = "rgba(29,78,216,0.55)";
+        for (i = 0; i < walls.length; i++) {
+          octx.beginPath();
+          octx.moveTo(walls[i].x1, walls[i].y1);
+          octx.lineTo(walls[i].x2, walls[i].y2);
+          octx.stroke();
+        }
+        octx.fillStyle = "#1d4ed8";
+        for (i = 0; i < walls.length; i++) {
+          octx.beginPath();
+          octx.arc(walls[i].x1, walls[i].y1, r / 2, 0, Math.PI * 2);
+          octx.fill();
+          octx.beginPath();
+          octx.arc(walls[i].x2, walls[i].y2, r / 2, 0, Math.PI * 2);
+          octx.fill();
+        }
+      }
       octx.lineWidth = Math.max(2, r / 3);
       octx.strokeStyle = "#e11d48";
       octx.fillStyle = "#e11d48";
@@ -143,11 +188,48 @@
         octx.lineTo(points[1].x, points[1].y);
         octx.stroke();
       }
-      for (var i = 0; i < points.length; i++) {
+      for (i = 0; i < points.length; i++) {
         octx.beginPath();
         octx.arc(points[i].x, points[i].y, r, 0, Math.PI * 2);
         octx.fill();
       }
+      if (chainStart) {
+        octx.fillStyle = "#16a34a";
+        octx.beginPath();
+        octx.arc(chainStart.x, chainStart.y, r, 0, Math.PI * 2);
+        octx.fill();
+      }
+      updateWallInfo();
+    }
+    function updateWallInfo() {
+      var total = 0;
+      for (var i = 0; i < walls.length; i++) {
+        total += dist({ x: walls[i].x1, y: walls[i].y1 }, { x: walls[i].x2, y: walls[i].y2 });
+      }
+      var text = "Walls: " + walls.length;
+      if (walls.length > 0 && mmPerPx !== null) {
+        text += " - total length " + (total * mmPerPx / 1000).toFixed(2) + " m";
+      }
+      wallInfo.textContent = text;
+    }
+    function nextWallPoint(p, start, wallList, snapRadius, ortho) {
+      var best = null, bestD = snapRadius, i, c, d;
+      for (i = 0; i < wallList.length; i++) {
+        c = { x: wallList[i].x1, y: wallList[i].y1 };
+        d = dist(p, c);
+        if (d <= bestD) { best = c; bestD = d; }
+        c = { x: wallList[i].x2, y: wallList[i].y2 };
+        d = dist(p, c);
+        if (d <= bestD) { best = c; bestD = d; }
+      }
+      if (best) { return { x: best.x, y: best.y }; }
+      if (ortho && start) {
+        var dx = Math.abs(p.x - start.x), dy = Math.abs(p.y - start.y);
+        var tol = Math.tan(6 * Math.PI / 180);
+        if (dy <= dx * tol) { return { x: p.x, y: start.y }; }
+        if (dx <= dy * tol) { return { x: start.x, y: p.y }; }
+      }
+      return { x: p.x, y: p.y };
     }
     function dist(a, b) {
       var dx = a.x - b.x, dy = a.y - b.y;
@@ -156,12 +238,16 @@
     function setMode(m) {
       mode = m;
       points = [];
+      chainStart = null;
       redrawOverlay();
       scaleForm.className = "hidden";
       result.textContent = "";
       bScale.className = (m === "scale") ? "on" : "";
       bMeasure.className = (m === "measure") ? "on" : "";
-      if (m === "scale") {
+      bWall.className = (m === "wall") ? "on" : "";
+      if (m === "wall") {
+        hint.textContent = "Tap the start of a wall, then tap each corner. Tap End chain to start a separate wall.";
+      } else if (m === "scale") {
         hint.textContent = "Tap the START and the END of something with a known length (a dimension on the drawing).";
       } else if (m === "measure") {
         hint.textContent = "Tap two points to measure the distance between them.";
@@ -170,6 +256,7 @@
       }
     }
     function resetTools() {
+      walls = [];
       mmPerPx = null;
       scaleInfo.textContent = "Scale not set yet.";
       setMode("none");
@@ -180,6 +267,19 @@
       var rect = over.getBoundingClientRect();
       var x = (e.clientX - rect.left) * (over.width / rect.width);
       var y = (e.clientY - rect.top) * (over.height / rect.height);
+      if (mode === "wall") {
+        if (mmPerPx === null) { showError("Set the scale first (tap Set scale)."); return; }
+        clearError();
+        var p = nextWallPoint({ x: x, y: y }, chainStart, walls, 16 / zoom, orthoBox.checked);
+        if (!chainStart) {
+          chainStart = p;
+        } else if (dist(p, chainStart) >= 3) {
+          walls.push({ x1: chainStart.x, y1: chainStart.y, x2: p.x, y2: p.y });
+          chainStart = p;
+        }
+        redrawOverlay();
+        return;
+      }
       if (points.length >= 2) { points = []; scaleForm.className = "hidden"; result.textContent = ""; }
       points.push({ x: x, y: y });
       redrawOverlay();
@@ -223,6 +323,28 @@
       if (mmPerPx === null) { showError("Set the scale first (tap Set scale)."); return; }
       clearError(); setMode("measure");
     });
+    bWall.addEventListener("click", function () {
+      if (!hasDrawing) { showError("Choose a drawing first."); return; }
+      if (mmPerPx === null) { showError("Set the scale first (tap Set scale)."); return; }
+      clearError(); setMode("wall");
+    });
+    document.getElementById("bEnd").addEventListener("click", function () {
+      chainStart = null; redrawOverlay();
+    });
+    document.getElementById("bUndo").addEventListener("click", function () {
+      if (walls.length > 0) {
+        var w = walls.pop();
+        chainStart = { x: w.x1, y: w.y1 };
+      } else {
+        chainStart = null;
+      }
+      redrawOverlay();
+    });
+    document.getElementById("bClear").addEventListener("click", function () {
+      if (walls.length === 0) { return; }
+      if (confirm("Delete all walls?")) { walls = []; chainStart = null; redrawOverlay(); }
+    });
+    wallThick.addEventListener("change", redrawOverlay);
     document.getElementById("zin").addEventListener("click", function () { zoomBy(1.4); });
     document.getElementById("zout").addEventListener("click", function () { zoomBy(1 / 1.4); });
     document.getElementById("zfit").addEventListener("click", function () { if (hasDrawing) { fitZoom(); } });
@@ -317,3 +439,4 @@
   </script>
 </body>
 </html>
+      

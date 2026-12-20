@@ -23,12 +23,14 @@
   #over { position: absolute; left: 0; top: 0; touch-action: manipulation; }
   #wallInfo { font-size: 17px; font-weight: bold; color: #1d4ed8; }
   .row { margin-top: 6px; font-size: 17px; }
+  #view3d { border: 1px solid #98a2b3; margin-top: 10px; line-height: 0; background: #dfe5ee; }
+  #view3d canvas { display: block; touch-action: none; }
   .hidden { display: none; }
 </style>
 </head>
 <body>
   <h1>Model Studio</h1>
-  <p>Step 5: draw the walls.</p>
+  <p>Step 6: see the walls in 3D.</p>
 
   <div class="box">
     <p><b>Choose a PDF, PNG or JPG floor plan:</b></p>
@@ -73,6 +75,19 @@
 
     <p id="result"></p>
 
+    <div>
+      <button id="b2d" class="on">2D plan</button>
+      <button id="b3d">3D view</button>
+    </div>
+    <div id="row3d" class="row hidden">
+      <label>Wall height (m): <input type="number" id="wallHeight" value="3" step="0.1" inputmode="decimal"></label>
+      <label style="margin-left:12px"><input type="checkbox" id="showPlan" checked> Show plan on floor</label>
+      <button id="bUpdate3d">Update 3D</button>
+      <button id="bReset3d">Reset view</button>
+    </div>
+    <p id="help3d" class="hidden">One finger: turn. Two fingers: zoom and move.</p>
+    <div id="view3d" class="hidden"></div>
+
     <div id="stage">
       <div id="inner">
         <canvas id="view" width="10" height="10"></canvas>
@@ -82,6 +97,8 @@
   </div>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
   <script>
     var fileInput = document.getElementById("file");
     var msg = document.getElementById("msg");
@@ -349,6 +366,187 @@
     document.getElementById("zout").addEventListener("click", function () { zoomBy(1 / 1.4); });
     document.getElementById("zfit").addEventListener("click", function () { if (hasDrawing) { fitZoom(); } });
 
+    // ---------- 3D view ----------
+    var view3d = document.getElementById("view3d");
+    var wallHeight = document.getElementById("wallHeight");
+    var showPlan = document.getElementById("showPlan");
+    var renderer = null, scene = null, camera = null, controls = null, modelGroup = null;
+    var is3D = false;
+    var savedScroll = { left: 0, top: 0 };
+
+    function init3D() {
+      if (renderer) { return true; }
+      if (typeof THREE === "undefined" || !THREE.OrbitControls) {
+        showError("The 3D library did not load. Check your internet and refresh the page.");
+        return false;
+      }
+      try {
+        renderer = new THREE.WebGLRenderer({ antialias: true });
+      } catch (e) {
+        showError("This browser could not start 3D: " + e.message);
+        renderer = null;
+        return false;
+      }
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setClearColor(0xdfe5ee);
+      view3d.appendChild(renderer.domElement);
+      scene = new THREE.Scene();
+      camera = new THREE.PerspectiveCamera(45, 1, 0.1, 1000);
+      scene.add(new THREE.HemisphereLight(0xffffff, 0x8899aa, 0.9));
+      var sun = new THREE.DirectionalLight(0xffffff, 0.8);
+      sun.position.set(10, 20, 8);
+      scene.add(sun);
+      controls = new THREE.OrbitControls(camera, renderer.domElement);
+      controls.addEventListener("change", render3D);
+      modelGroup = new THREE.Group();
+      scene.add(modelGroup);
+      return true;
+    }
+    function resize3D() {
+      if (!renderer) { return; }
+      var w = view3d.clientWidth;
+      var h = Math.round(window.innerHeight * 0.6);
+      renderer.setSize(w, h);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      render3D();
+    }
+    function render3D() {
+      if (renderer) { renderer.render(scene, camera); }
+    }
+    function clearModel() {
+      while (modelGroup.children.length > 0) {
+        var child = modelGroup.children[0];
+        modelGroup.remove(child);
+        if (child.geometry) { child.geometry.dispose(); }
+        if (child.material) {
+          if (child.material.map) { child.material.map.dispose(); }
+          child.material.dispose();
+        }
+      }
+    }
+    function endIsConnected(i, endNo, wallList, tolerance) {
+      var px = endNo === 1 ? wallList[i].x1 : wallList[i].x2;
+      var py = endNo === 1 ? wallList[i].y1 : wallList[i].y2;
+      for (var j = 0; j < wallList.length; j++) {
+        if (j === i) { continue; }
+        if (dist({ x: px, y: py }, { x: wallList[j].x1, y: wallList[j].y1 }) <= tolerance) { return true; }
+        if (dist({ x: px, y: py }, { x: wallList[j].x2, y: wallList[j].y2 }) <= tolerance) { return true; }
+      }
+      return false;
+    }
+    // Turns the traced walls into a list of boxes measured in metres.
+    function computeWallBoxes(wallList, k, t, h) {
+      var boxes = [];
+      for (var i = 0; i < wallList.length; i++) {
+        var x1 = wallList[i].x1 * k, z1 = wallList[i].y1 * k;
+        var x2 = wallList[i].x2 * k, z2 = wallList[i].y2 * k;
+        var dx = x2 - x1, dz = z2 - z1;
+        var len = Math.sqrt(dx * dx + dz * dz);
+        if (len < 0.01) { continue; }
+        var ux = dx / len, uz = dz / len;
+        var e1 = endIsConnected(i, 1, wallList, 2) ? t / 2 : 0;
+        var e2 = endIsConnected(i, 2, wallList, 2) ? t / 2 : 0;
+        boxes.push({
+          length: len + e1 + e2,
+          height: h,
+          thickness: t,
+          cx: (x1 + x2) / 2 + ux * (e2 - e1) / 2,
+          cy: h / 2,
+          cz: (z1 + z2) / 2 + uz * (e2 - e1) / 2,
+          rotY: -Math.atan2(dz, dx)
+        });
+      }
+      return boxes;
+    }
+    function frameModel() {
+      var k = mmPerPx / 1000;
+      var minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      for (var i = 0; i < walls.length; i++) {
+        minX = Math.min(minX, walls[i].x1 * k, walls[i].x2 * k);
+        maxX = Math.max(maxX, walls[i].x1 * k, walls[i].x2 * k);
+        minZ = Math.min(minZ, walls[i].y1 * k, walls[i].y2 * k);
+        maxZ = Math.max(maxZ, walls[i].y1 * k, walls[i].y2 * k);
+      }
+      var cx = (minX + maxX) / 2, cz = (minZ + maxZ) / 2;
+      var size = Math.max(maxX - minX, maxZ - minZ, 2);
+      controls.target.set(cx, 0, cz);
+      camera.position.set(cx + size * 0.9, size * 0.9 + 2, cz + size * 1.1);
+      camera.near = 0.1;
+      camera.far = size * 20 + 100;
+      camera.updateProjectionMatrix();
+      controls.update();
+    }
+    function build3D() {
+      var k = mmPerPx / 1000;
+      var t = parseFloat(String(wallThick.value).replace(",", "."));
+      if (!(t > 0)) { t = 0.2; }
+      var h = parseFloat(String(wallHeight.value).replace(",", "."));
+      if (!(h > 0)) { h = 3; }
+      clearModel();
+      var boxes = computeWallBoxes(walls, k, t, h);
+      var wallMat = new THREE.MeshLambertMaterial({ color: 0xf2efe9 });
+      for (var i = 0; i < boxes.length; i++) {
+        var b = boxes[i];
+        var mesh = new THREE.Mesh(new THREE.BoxGeometry(b.length, b.height, b.thickness), wallMat);
+        mesh.position.set(b.cx, b.cy, b.cz);
+        mesh.rotation.y = b.rotY;
+        modelGroup.add(mesh);
+      }
+      if (showPlan.checked) {
+        var tex = new THREE.CanvasTexture(base);
+        tex.minFilter = THREE.LinearFilter;
+        tex.generateMipmaps = false;
+        var pw = base.width * k, ph = base.height * k;
+        var plane = new THREE.Mesh(new THREE.PlaneGeometry(pw, ph), new THREE.MeshBasicMaterial({ map: tex }));
+        plane.rotation.x = -Math.PI / 2;
+        plane.position.set(pw / 2, -0.01, ph / 2);
+        modelGroup.add(plane);
+      }
+      render3D();
+    }
+    function show3D() {
+      clearError();
+      if (!hasDrawing || mmPerPx === null || walls.length === 0) {
+        showError("Set the scale and draw some walls first.");
+        return;
+      }
+      if (!init3D()) { return; }
+      savedScroll.left = stage.scrollLeft;
+      savedScroll.top = stage.scrollTop;
+      stage.className = "hidden";
+      view3d.className = "";
+      document.getElementById("row3d").className = "row";
+      document.getElementById("help3d").className = "";
+      is3D = true;
+      document.getElementById("b2d").className = "";
+      document.getElementById("b3d").className = "on";
+      resize3D();
+      build3D();
+      frameModel();
+      render3D();
+    }
+    function show2D() {
+      is3D = false;
+      view3d.className = "hidden";
+      document.getElementById("row3d").className = "row hidden";
+      document.getElementById("help3d").className = "hidden";
+      stage.className = "";
+      stage.scrollLeft = savedScroll.left;
+      stage.scrollTop = savedScroll.top;
+      document.getElementById("b2d").className = "on";
+      document.getElementById("b3d").className = "";
+    }
+    document.getElementById("b3d").addEventListener("click", show3D);
+    document.getElementById("b2d").addEventListener("click", show2D);
+    document.getElementById("bUpdate3d").addEventListener("click", function () {
+      if (is3D) { build3D(); }
+    });
+    document.getElementById("bReset3d").addEventListener("click", function () {
+      if (is3D) { frameModel(); render3D(); }
+    });
+    window.addEventListener("resize", function () { if (is3D) { resize3D(); } });
+
     // ---------- images ----------
     function drawImageFile(file) {
       var url = URL.createObjectURL(file);
@@ -422,6 +620,7 @@
       var file = fileInput.files && fileInput.files[0];
       if (!file) { return; }
       fileName = file.name;
+      if (is3D) { show2D(); }
       msg.textContent = "Loading " + file.name + " ...";
       var name = file.name.toLowerCase();
       pdfDoc = null;
@@ -439,4 +638,3 @@
   </script>
 </body>
 </html>
-      

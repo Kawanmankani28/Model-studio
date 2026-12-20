@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Model Studio</title>
+<style>
+  body { font-family: -apple-system, Arial, sans-serif; margin: 0; padding: 16px; background: #f4f5f7; color: #1b1f24; }
+  h1 { margin: 0 0 4px 0; font-size: 24px; }
+  p { margin: 6px 0; }
+  .box { background: #fff; border: 1px solid #d0d5dd; border-radius: 10px; padding: 14px; margin-top: 12px; }
+  input[type=file] { font-size: 18px; padding: 8px 0; }
+  input[type=number] { font-size: 18px; padding: 6px; width: 110px; }
+  button { font-size: 17px; padding: 10px 14px; margin: 4px 4px 4px 0; border-radius: 8px; border: 1px solid #98a2b3; background: #fff; color: #1b1f24; }
+  button.on { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+  #msg { font-size: 16px; color: #344054; }
+  #err { font-size: 16px; color: #b42318; font-weight: bold; }
+  #hint { font-size: 16px; color: #1d4ed8; font-weight: bold; }
+  #result { font-size: 20px; font-weight: bold; color: #067647; }
+  #stage { height: 60vh; overflow: auto; border: 1px solid #98a2b3; background: #e4e7ec; margin-top: 10px; -webkit-overflow-scrolling: touch; }
+  #inner { position: relative; display: inline-block; }
+  #view { display: block; background: #fff; }
+  #over { position: absolute; left: 0; top: 0; touch-action: manipulation; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+  <h1>Model Studio</h1>
+  <p>Step 4: zoom, set the scale, and measure.</p>
+
+  <div class="box">
+    <p><b>Choose a PDF, PNG or JPG floor plan:</b></p>
+    <input type="file" id="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/*">
+    <p id="msg">No drawing chosen yet.</p>
+    <p id="err"></p>
+
+    <div id="pager" class="hidden">
+      <button id="prev">&lt; Prev page</button>
+      <span id="pageLabel"></span>
+      <button id="next">Next page &gt;</button>
+    </div>
+
+    <div>
+      <button id="zin">Zoom +</button>
+      <button id="zout">Zoom -</button>
+      <button id="zfit">Fit</button>
+      <button id="bScale">Set scale</button>
+      <button id="bMeasure">Measure</button>
+    </div>
+
+    <p id="hint"></p>
+    <p id="scaleInfo">Scale not set yet.</p>
+
+    <div id="scaleForm" class="hidden">
+      <label>Real length of your line (metres):
+        <input type="number" id="realLen" step="any" inputmode="decimal">
+      </label>
+      <button id="saveScale">Save scale</button>
+    </div>
+
+    <p id="result"></p>
+
+    <div id="stage">
+      <div id="inner">
+        <canvas id="view" width="10" height="10"></canvas>
+        <canvas id="over" width="10" height="10"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script>
+    var fileInput = document.getElementById("file");
+    var msg = document.getElementById("msg");
+    var err = document.getElementById("err");
+    var hint = document.getElementById("hint");
+    var scaleInfo = document.getElementById("scaleInfo");
+    var scaleForm = document.getElementById("scaleForm");
+    var realLen = document.getElementById("realLen");
+    var result = document.getElementById("result");
+    var pager = document.getElementById("pager");
+    var pageLabel = document.getElementById("pageLabel");
+    var stage = document.getElementById("stage");
+    var base = document.getElementById("view");
+    var over = document.getElementById("over");
+    var bctx = base.getContext("2d");
+    var octx = over.getContext("2d");
+    var bScale = document.getElementById("bScale");
+    var bMeasure = document.getElementById("bMeasure");
+
+    var MAX_SIZE = 2400;
+    var pdfDoc = null;
+    var pageNum = 1;
+    var zoom = 1;
+    var mode = "none";
+    var points = [];
+    var mmPerPx = null;
+    var pendingPx = 0;
+    var hasDrawing = false;
+    var fileName = "";
+
+    function showError(t) { err.textContent = t; }
+    function clearError() { err.textContent = ""; }
+
+    // ---------- canvas size and zoom ----------
+    function setCanvasSize(w, h) {
+      base.width = w; base.height = h;
+      over.width = w; over.height = h;
+      fitZoom();
+    }
+    function applyZoom() {
+      var w = Math.round(base.width * zoom);
+      var h = Math.round(base.height * zoom);
+      base.style.width = w + "px"; base.style.height = h + "px";
+      over.style.width = w + "px"; over.style.height = h + "px";
+    }
+    function fitZoom() {
+      zoom = (stage.clientWidth - 4) / base.width;
+      applyZoom();
+      stage.scrollLeft = 0; stage.scrollTop = 0;
+    }
+    function zoomBy(factor) {
+      if (!hasDrawing) { return; }
+      var oldZoom = zoom;
+      var cx = (stage.scrollLeft + stage.clientWidth / 2) / oldZoom;
+      var cy = (stage.scrollTop + stage.clientHeight / 2) / oldZoom;
+      zoom = Math.max(0.05, Math.min(8, zoom * factor));
+      applyZoom();
+      stage.scrollLeft = cx * zoom - stage.clientWidth / 2;
+      stage.scrollTop = cy * zoom - stage.clientHeight / 2;
+    }
+
+    // ---------- tools ----------
+    function redrawOverlay() {
+      octx.clearRect(0, 0, over.width, over.height);
+      var r = Math.max(6, over.width / 120);
+      octx.lineWidth = Math.max(2, r / 3);
+      octx.strokeStyle = "#e11d48";
+      octx.fillStyle = "#e11d48";
+      if (points.length === 2) {
+        octx.beginPath();
+        octx.moveTo(points[0].x, points[0].y);
+        octx.lineTo(points[1].x, points[1].y);
+        octx.stroke();
+      }
+      for (var i = 0; i < points.length; i++) {
+        octx.beginPath();
+        octx.arc(points[i].x, points[i].y, r, 0, Math.PI * 2);
+        octx.fill();
+      }
+    }
+    function dist(a, b) {
+      var dx = a.x - b.x, dy = a.y - b.y;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+    function setMode(m) {
+      mode = m;
+      points = [];
+      redrawOverlay();
+      scaleForm.className = "hidden";
+      result.textContent = "";
+      bScale.className = (m === "scale") ? "on" : "";
+      bMeasure.className = (m === "measure") ? "on" : "";
+      if (m === "scale") {
+        hint.textContent = "Tap the START and the END of something with a known length (a dimension on the drawing).";
+      } else if (m === "measure") {
+        hint.textContent = "Tap two points to measure the distance between them.";
+      } else {
+        hint.textContent = "";
+      }
+    }
+    function resetTools() {
+      mmPerPx = null;
+      scaleInfo.textContent = "Scale not set yet.";
+      setMode("none");
+    }
+
+    over.addEventListener("click", function (e) {
+      if (mode === "none" || !hasDrawing) { return; }
+      var rect = over.getBoundingClientRect();
+      var x = (e.clientX - rect.left) * (over.width / rect.width);
+      var y = (e.clientY - rect.top) * (over.height / rect.height);
+      if (points.length >= 2) { points = []; scaleForm.className = "hidden"; result.textContent = ""; }
+      points.push({ x: x, y: y });
+      redrawOverlay();
+      if (points.length === 2) {
+        var d = dist(points[0], points[1]);
+        if (mode === "scale") {
+          pendingPx = d;
+          scaleForm.className = "";
+          hint.textContent = "Your line is " + Math.round(d) + " pixels long. Type its real length below, then tap Save scale.";
+        } else if (mode === "measure") {
+          if (mmPerPx === null) {
+            result.textContent = "";
+            showError("Set the scale first (tap Set scale).");
+          } else {
+            clearError();
+            result.textContent = "Distance: " + (d * mmPerPx / 1000).toFixed(2) + " m";
+          }
+        }
+      }
+    });
+
+    document.getElementById("saveScale").addEventListener("click", function () {
+      clearError();
+      var v = parseFloat(String(realLen.value).replace(",", "."));
+      if (!(v > 0) || !(pendingPx > 0)) {
+        showError("Type a length bigger than 0, for example 3.5");
+        return;
+      }
+      mmPerPx = v * 1000 / pendingPx;
+      scaleInfo.textContent = "Scale set: 1 pixel = " + mmPerPx.toFixed(2) + " mm";
+      realLen.value = "";
+      setMode("measure");
+    });
+
+    bScale.addEventListener("click", function () {
+      if (!hasDrawing) { showError("Choose a drawing first."); return; }
+      clearError(); setMode("scale");
+    });
+    bMeasure.addEventListener("click", function () {
+      if (!hasDrawing) { showError("Choose a drawing first."); return; }
+      if (mmPerPx === null) { showError("Set the scale first (tap Set scale)."); return; }
+      clearError(); setMode("measure");
+    });
+    document.getElementById("zin").addEventListener("click", function () { zoomBy(1.4); });
+    document.getElementById("zout").addEventListener("click", function () { zoomBy(1 / 1.4); });
+    document.getElementById("zfit").addEventListener("click", function () { if (hasDrawing) { fitZoom(); } });
+
+    // ---------- images ----------
+    function drawImageFile(file) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        var s = Math.min(1, MAX_SIZE / Math.max(img.width, img.height));
+        setCanvasSize(Math.round(img.width * s), Math.round(img.height * s));
+        bctx.fillStyle = "#ffffff";
+        bctx.fillRect(0, 0, base.width, base.height);
+        bctx.drawImage(img, 0, 0, base.width, base.height);
+        hasDrawing = true;
+        resetTools();
+        msg.textContent = file.name + " - image " + img.width + " x " + img.height + " pixels";
+        URL.revokeObjectURL(url);
+      };
+      img.onerror = function () { showError("Could not open this image. Try a PNG or JPG."); };
+      img.src = url;
+    }
+
+    // ---------- PDF ----------
+    function renderPdfPage() {
+      pdfDoc.getPage(pageNum).then(function (page) {
+        var vp1 = page.getViewport({ scale: 1 });
+        var s = Math.min(3, MAX_SIZE / Math.max(vp1.width, vp1.height));
+        var vp = page.getViewport({ scale: s });
+        setCanvasSize(Math.round(vp.width), Math.round(vp.height));
+        bctx.fillStyle = "#ffffff";
+        bctx.fillRect(0, 0, base.width, base.height);
+        return page.render({ canvasContext: bctx, viewport: vp }).promise.then(function () {
+          hasDrawing = true;
+          resetTools();
+          pageLabel.textContent = " Page " + pageNum + " of " + pdfDoc.numPages + " ";
+          msg.textContent = fileName + " - PDF page " + pageNum + " of " + pdfDoc.numPages;
+        });
+      }).catch(function (e) {
+        showError("Could not show this PDF page: " + e.message);
+      });
+    }
+    function drawPdfFile(file) {
+      if (typeof pdfjsLib === "undefined") {
+        showError("PDF reader did not load. Check your internet and refresh the page.");
+        return;
+      }
+      pdfjsLib.GlobalWorkerOptions.workerSrc =
+        "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+      var reader = new FileReader();
+      reader.onload = function () {
+        var data = new Uint8Array(reader.result);
+        pdfjsLib.getDocument({ data: data }).promise.then(function (pdf) {
+          pdfDoc = pdf;
+          pageNum = 1;
+          pager.className = pdf.numPages > 1 ? "" : "hidden";
+          renderPdfPage();
+        }).catch(function (e) {
+          showError("Could not open this PDF: " + e.message);
+        });
+      };
+      reader.onerror = function () { showError("Could not read the file."); };
+      reader.readAsArrayBuffer(file);
+    }
+    document.getElementById("prev").addEventListener("click", function () {
+      if (pdfDoc && pageNum > 1) { pageNum--; renderPdfPage(); }
+    });
+    document.getElementById("next").addEventListener("click", function () {
+      if (pdfDoc && pageNum < pdfDoc.numPages) { pageNum++; renderPdfPage(); }
+    });
+
+    // ---------- choosing a file ----------
+    fileInput.addEventListener("change", function () {
+      clearError();
+      var file = fileInput.files && fileInput.files[0];
+      if (!file) { return; }
+      fileName = file.name;
+      msg.textContent = "Loading " + file.name + " ...";
+      var name = file.name.toLowerCase();
+      pdfDoc = null;
+      pager.className = "hidden";
+      if (name.endsWith(".pdf") || file.type === "application/pdf") {
+        drawPdfFile(file);
+      } else if (name.endsWith(".dxf") || name.endsWith(".dwg")) {
+        showError("DXF and DWG support comes in a later step.");
+      } else if (file.type.indexOf("image/") === 0) {
+        drawImageFile(file);
+      } else {
+        showError("This file type is not supported. Use PDF, PNG or JPG.");
+      }
+    });
+  </script>
+</body>
+</html>

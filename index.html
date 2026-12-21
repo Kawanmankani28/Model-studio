@@ -31,13 +31,32 @@
 </head>
 <body>
   <h1>Model Studio</h1>
-  <p>Step 12: IFC export for BIM.</p>
+  <p>Step 13: DXF import.</p>
 
   <div class="box">
-    <p><b>Choose a PDF, PNG or JPG floor plan:</b></p>
-    <input type="file" id="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/*">
+    <p><b>Choose a PDF, PNG, JPG or DXF floor plan:</b></p>
+    <input type="file" id="file" accept=".pdf,.png,.jpg,.jpeg,.dxf,application/pdf,image/*">
     <p id="msg">No drawing chosen yet.</p>
     <p id="err"></p>
+
+    <div id="dxfBox" class="hidden">
+      <p id="dxfInfo"></p>
+      <div class="row">
+        <label>Units in the file:
+          <select id="dxfUnits">
+            <option value="1">millimetres</option>
+            <option value="10">centimetres</option>
+            <option value="1000">metres</option>
+            <option value="25.4">inches</option>
+            <option value="304.8">feet</option>
+          </select>
+        </label>
+      </div>
+      <div class="row">
+        <label>Wall layer: <select id="dxfLayer"></select></label>
+      </div>
+      <div class="row"><button id="bDxfWalls">Make walls from this layer</button></div>
+    </div>
 
     <div class="row">
       <button id="bSaveProj">Save project</button>
@@ -1601,6 +1620,7 @@
         var data;
         try { data = JSON.parse(String(reader.result)); }
         catch (e) { showError("This is not a Model Studio project file."); return; }
+        hideDxf();
         loadProjectData(data);
       };
       reader.onerror = function () { showError("Could not read the project file."); };
@@ -1674,6 +1694,264 @@
       if (pdfDoc && pageNum < pdfDoc.numPages) { pageNum++; renderPdfPage(); }
     });
 
+
+    // ---------- DXF import ----------
+    var dxfData = null;
+    var dxfView = null;
+    var dxfBox = document.getElementById("dxfBox");
+    var dxfInfo = document.getElementById("dxfInfo");
+    var dxfUnits = document.getElementById("dxfUnits");
+    var dxfLayer = document.getElementById("dxfLayer");
+    var DXF_MAX_SEGMENTS = 6000;
+
+    function hideDxf() {
+      dxfData = null;
+      dxfView = null;
+      dxfBox.className = "hidden";
+    }
+
+    function parseDxf(text) {
+      if (text.charCodeAt(0) === 0xFEFF) { text = text.slice(1); }
+      if (/^AutoCAD Binary DXF/.test(text)) {
+        throw new Error("This is a binary DXF. Save it again as an ASCII DXF (for example R12 or 2000) and try again.");
+      }
+      var L = text.split(/\r\n|\r|\n/);
+      var pairs = [];
+      for (var i = 0; i + 1 < L.length; i += 2) {
+        var code = parseInt(String(L[i]).replace(/^\s+|\s+$/g, ""), 10);
+        if (isNaN(code)) { throw new Error("This does not look like a DXF file."); }
+        pairs.push({ c: code, v: String(L[i + 1]).replace(/^\s+|\s+$/g, "") });
+      }
+      var out = { insunits: 0, segs: [], arcs: [], layers: {}, skipped: {} };
+      var section = "";
+      var ents = [];
+      var cur = null;
+      var n;
+      for (n = 0; n < pairs.length; n++) {
+        var pr = pairs[n];
+        if (pr.c === 0) {
+          if (pr.v === "SECTION") { section = "?"; cur = null; continue; }
+          if (pr.v === "ENDSEC") { section = ""; cur = null; continue; }
+          if (section === "ENTITIES") { cur = { type: pr.v, p: [] }; ents.push(cur); }
+          continue;
+        }
+        if (section === "?" && pr.c === 2) { section = pr.v; continue; }
+        if (section === "HEADER" && pr.c === 9 && pr.v === "$INSUNITS" && pairs[n + 1] && pairs[n + 1].c === 70) {
+          out.insunits = parseInt(pairs[n + 1].v, 10) || 0;
+          continue;
+        }
+        if (section === "ENTITIES" && cur) { cur.p.push(pr); }
+      }
+      if (ents.length === 0) { throw new Error("No drawing entities found in this DXF."); }
+
+      function num(v) { var x = parseFloat(v); return isNaN(x) ? null : x; }
+      function addSeg(x1, y1, x2, y2, layer) {
+        if (x1 === null || y1 === null || x2 === null || y2 === null) { return; }
+        if (Math.abs(x1 - x2) < 1e-9 && Math.abs(y1 - y2) < 1e-9) { return; }
+        out.segs.push({ x1: x1, y1: y1, x2: x2, y2: y2, layer: layer });
+        out.layers[layer] = (out.layers[layer] || 0) + 1;
+      }
+      function addPoly(verts, closed, layer) {
+        for (var a = 0; a + 1 < verts.length; a++) {
+          addSeg(verts[a].x, verts[a].y, verts[a + 1].x, verts[a + 1].y, layer);
+        }
+        if (closed && verts.length > 2) {
+          addSeg(verts[verts.length - 1].x, verts[verts.length - 1].y, verts[0].x, verts[0].y, layer);
+        }
+      }
+      function skip(t) { out.skipped[t] = (out.skipped[t] || 0) + 1; }
+
+      var poly = null;
+      for (n = 0; n < ents.length; n++) {
+        var e = ents[n];
+        var layer = "0";
+        var k;
+        for (k = 0; k < e.p.length; k++) { if (e.p[k].c === 8) { layer = e.p[k].v || "0"; break; } }
+        function first(code) {
+          for (var q = 0; q < e.p.length; q++) { if (e.p[q].c === code) { return num(e.p[q].v); } }
+          return null;
+        }
+        if (e.type === "LINE") {
+          addSeg(first(10), first(20), first(11), first(21), layer);
+        } else if (e.type === "LWPOLYLINE") {
+          var verts = [];
+          var flags = 0;
+          for (k = 0; k < e.p.length; k++) {
+            var c = e.p[k].c;
+            if (c === 70) { flags = parseInt(e.p[k].v, 10) || 0; }
+            else if (c === 10) { verts.push({ x: num(e.p[k].v), y: null }); }
+            else if (c === 20 && verts.length) { verts[verts.length - 1].y = num(e.p[k].v); }
+          }
+          verts = verts.filter(function (v) { return v.x !== null && v.y !== null; });
+          addPoly(verts, (flags & 1) === 1, layer);
+        } else if (e.type === "POLYLINE") {
+          var fl = first(70) || 0;
+          poly = { verts: [], closed: (fl & 1) === 1, layer: layer, mesh: (fl & 64) === 64 || (fl & 16) === 16 };
+        } else if (e.type === "VERTEX") {
+          if (poly && !poly.mesh) {
+            var vx = first(10), vy = first(20);
+            if (vx !== null && vy !== null) { poly.verts.push({ x: vx, y: vy }); }
+          }
+        } else if (e.type === "SEQEND") {
+          if (poly && !poly.mesh) { addPoly(poly.verts, poly.closed, poly.layer); }
+          poly = null;
+        } else if (e.type === "ARC") {
+          var acx = first(10), acy = first(20), ar = first(40), a0 = first(50), a1 = first(51);
+          if (acx !== null && acy !== null && ar !== null && ar > 0 && a0 !== null && a1 !== null) {
+            out.arcs.push({ cx: acx, cy: acy, r: ar, a0: a0, a1: a1, layer: layer });
+          }
+        } else if (e.type === "CIRCLE") {
+          var ccx = first(10), ccy = first(20), cr = first(40);
+          if (ccx !== null && ccy !== null && cr !== null && cr > 0) {
+            out.arcs.push({ cx: ccx, cy: ccy, r: cr, a0: 0, a1: 360, layer: layer });
+          }
+        } else {
+          skip(e.type);
+        }
+      }
+      if (out.segs.length === 0) { throw new Error("No lines were found in this DXF."); }
+      if (out.segs.length > DXF_MAX_SEGMENTS) {
+        throw new Error("This DXF has " + out.segs.length + " lines, which is too many for this step (limit " + DXF_MAX_SEGMENTS + "). Remove furniture and details, or export only the walls layer.");
+      }
+      var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      function grow(x, y) {
+        if (x < minX) { minX = x; } if (x > maxX) { maxX = x; }
+        if (y < minY) { minY = y; } if (y > maxY) { maxY = y; }
+      }
+      out.segs.forEach(function (sg) { grow(sg.x1, sg.y1); grow(sg.x2, sg.y2); });
+      out.arcs.forEach(function (ar2) {
+        grow(ar2.cx - ar2.r, ar2.cy - ar2.r); grow(ar2.cx + ar2.r, ar2.cy + ar2.r);
+      });
+      out.bounds = { minX: minX, minY: minY, maxX: maxX, maxY: maxY };
+      return out;
+    }
+
+    // draw the DXF onto the base canvas; hl = layer name to highlight (or null)
+    function renderDxf(hl) {
+      var b = dxfData.bounds;
+      var v = dxfView;
+      bctx.fillStyle = "#ffffff";
+      bctx.fillRect(0, 0, base.width, base.height);
+      function X(x) { return (x - b.minX) * v.s + v.margin; }
+      function Y(y) { return base.height - v.margin - (y - b.minY) * v.s; }
+      function pass(onlyHl) {
+        bctx.lineWidth = onlyHl ? 2 : 1.2;
+        bctx.strokeStyle = (hl && !onlyHl) ? "#a8a8a8" : "#000000";
+        bctx.beginPath();
+        dxfData.segs.forEach(function (sg) {
+          if (hl && ((sg.layer === hl) !== onlyHl)) { return; }
+          if (!hl && onlyHl) { return; }
+          bctx.moveTo(X(sg.x1), Y(sg.y1));
+          bctx.lineTo(X(sg.x2), Y(sg.y2));
+        });
+        bctx.stroke();
+        dxfData.arcs.forEach(function (a) {
+          if (hl && ((a.layer === hl) !== onlyHl)) { return; }
+          if (!hl && onlyHl) { return; }
+          var a1 = a.a1;
+          while (a1 <= a.a0) { a1 += 360; }
+          bctx.beginPath();
+          bctx.arc(X(a.cx), Y(a.cy), a.r * v.s, -a1 * Math.PI / 180, -a.a0 * Math.PI / 180, false);
+          bctx.stroke();
+        });
+      }
+      if (hl) { pass(false); pass(true); } else { pass(false); }
+    }
+
+    function dxfApplyUnits() {
+      if (!dxfData || !dxfView) { return; }
+      var mmPerUnit = parseFloat(dxfUnits.value);
+      mmPerPx = mmPerUnit / dxfView.s;
+      var b = dxfData.bounds;
+      var wm = (b.maxX - b.minX) * mmPerUnit / 1000;
+      var hm = (b.maxY - b.minY) * mmPerUnit / 1000;
+      scaleInfo.textContent = "Scale set from the DXF: 1 pixel = " + mmPerPx.toFixed(2) + " mm";
+      var t = "Drawing size: " + wm.toFixed(2) + " m x " + hm.toFixed(2) + " m. " +
+        dxfData.segs.length + " lines, " + dxfData.arcs.length + " arcs/circles.";
+      if (Math.max(wm, hm) < 3 || Math.max(wm, hm) > 200) {
+        t += " This size looks unusual. Check the Units box.";
+      }
+      if (dxfData.insunits === 0) {
+        t += " The file does not say which units it uses, so please check the Units box.";
+      }
+      var sk = Object.keys(dxfData.skipped);
+      if (sk.length) {
+        var parts = sk.map(function (k) { return dxfData.skipped[k] + " " + k; });
+        t += " Not shown in this step: " + parts.join(", ") + ".";
+      }
+      dxfInfo.textContent = t;
+    }
+
+    function drawDxfFile(file) {
+      var reader = new FileReader();
+      reader.onload = function () {
+        var data;
+        try { data = parseDxf(String(reader.result)); }
+        catch (e) { showError(e.message); msg.textContent = "No drawing chosen yet."; return; }
+        dxfData = data;
+        var b = data.bounds;
+        var spanX = b.maxX - b.minX, spanY = b.maxY - b.minY;
+        var span = Math.max(spanX, spanY);
+        if (!(span > 0)) { showError("This DXF has no size."); dxfData = null; return; }
+        var margin = 30;
+        var s = (2000 - 2 * margin) / span;
+        dxfView = { s: s, margin: margin };
+        setCanvasSize(Math.max(100, Math.round(spanX * s + 2 * margin)), Math.max(100, Math.round(spanY * s + 2 * margin)));
+        hasDrawing = true;
+        resetTools();
+        // units box
+        var map = { 1: "25.4", 2: "304.8", 4: "1", 5: "10", 6: "1000" };
+        dxfUnits.value = map[data.insunits] || "1";
+        // layer list
+        var names = Object.keys(data.layers).sort(function (a, c) { return data.layers[c] - data.layers[a]; });
+        dxfLayer.innerHTML = "";
+        var pick = names[0];
+        names.forEach(function (nm) {
+          var o = document.createElement("option");
+          o.value = nm;
+          o.textContent = nm + " (" + data.layers[nm] + " lines)";
+          dxfLayer.appendChild(o);
+          if (/wall/i.test(nm) && !/wall/i.test(pick)) { pick = nm; }
+        });
+        dxfLayer.value = pick;
+        dxfBox.className = "";
+        renderDxf(pick);
+        dxfApplyUnits();
+        msg.textContent = file.name + " - DXF, " + data.segs.length + " lines";
+      };
+      reader.onerror = function () { showError("Could not read the file."); };
+      reader.readAsText(file);
+    }
+
+    dxfUnits.addEventListener("change", function () { clearError(); dxfApplyUnits(); });
+    dxfLayer.addEventListener("change", function () {
+      clearError();
+      if (dxfData) { renderDxf(dxfLayer.value); }
+    });
+    document.getElementById("bDxfWalls").addEventListener("click", function () {
+      clearError();
+      if (!dxfData || !dxfView) { showError("Choose a DXF drawing first."); return; }
+      if (walls.length > 0) { showError("Walls already exist. Tap Clear walls first."); return; }
+      var layerName = dxfLayer.value;
+      var b = dxfData.bounds, v = dxfView;
+      var count = 0;
+      dxfData.segs.forEach(function (sg) {
+        if (sg.layer !== layerName) { return; }
+        var x1 = (sg.x1 - b.minX) * v.s + v.margin;
+        var y1 = base.height - v.margin - (sg.y1 - b.minY) * v.s;
+        var x2 = (sg.x2 - b.minX) * v.s + v.margin;
+        var y2 = base.height - v.margin - (sg.y2 - b.minY) * v.s;
+        if (Math.sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)) < 3) { return; }
+        walls.push({ x1: x1, y1: y1, x2: x2, y2: y2 });
+        count++;
+      });
+      chainStart = null;
+      renderDxf(null);
+      redrawOverlay();
+      if (count === 0) { showError("That layer has no lines long enough to make walls."); return; }
+      msg.textContent = fileName + " - " + count + " walls made from layer " + layerName;
+    });
+
     // ---------- choosing a file ----------
     fileInput.addEventListener("change", function () {
       clearError();
@@ -1685,16 +1963,221 @@
       var name = file.name.toLowerCase();
       pdfDoc = null;
       pager.className = "hidden";
+      hideDxf();
       if (name.endsWith(".pdf") || file.type === "application/pdf") {
         drawPdfFile(file);
-      } else if (name.endsWith(".dxf") || name.endsWith(".dwg")) {
-        showError("DXF and DWG support comes in a later step.");
+      } else if (name.endsWith(".dxf")) {
+        drawDxfFile(file);
+      } else if (name.endsWith(".dwg")) {
+        showError("DWG files are not supported. In your CAD program use Save As and choose DXF, then choose that file.");
       } else if (file.type.indexOf("image/") === 0) {
         drawImageFile(file);
       } else {
-        showError("This file type is not supported. Use PDF, PNG or JPG.");
+        showError("This file type is not supported. Use PDF, PNG, JPG or DXF.");
       }
     });
   </script>
 </body>
 </html>
+0
+SECTION
+2
+HEADER
+9
+$INSUNITS
+70
+4
+0
+ENDSEC
+0
+SECTION
+2
+ENTITIES
+0
+LINE
+8
+A-WALL
+10
+0
+20
+0
+30
+0
+11
+8000
+21
+0
+31
+0
+0
+LINE
+8
+A-WALL
+10
+8000
+20
+0
+30
+0
+11
+8000
+21
+6000
+31
+0
+0
+LINE
+8
+A-WALL
+10
+8000
+20
+6000
+30
+0
+11
+0
+21
+6000
+31
+0
+0
+LINE
+8
+A-WALL
+10
+0
+20
+6000
+30
+0
+11
+0
+21
+0
+31
+0
+0
+LINE
+8
+A-WALL
+10
+4500
+20
+0
+30
+0
+11
+4500
+21
+6000
+31
+0
+0
+LINE
+8
+A-WALL
+10
+4500
+20
+3000
+30
+0
+11
+8000
+21
+3000
+31
+0
+0
+ARC
+8
+A-DOOR
+10
+4500
+20
+1000
+40
+900
+50
+270
+51
+360
+0
+LINE
+8
+FURN
+10
+500
+20
+500
+30
+0
+11
+2500
+21
+500
+31
+0
+0
+LINE
+8
+FURN
+10
+2500
+20
+500
+30
+0
+11
+2500
+21
+1300
+31
+0
+0
+LINE
+8
+FURN
+10
+2500
+20
+1300
+30
+0
+11
+500
+21
+1300
+31
+0
+0
+LINE
+8
+FURN
+10
+500
+20
+1300
+30
+0
+11
+500
+21
+500
+31
+0
+0
+CIRCLE
+8
+FURN
+10
+6200
+20
+1500
+40
+400
+0
+ENDSEC
+0
+EOF

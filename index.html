@@ -31,13 +31,18 @@
 </head>
 <body>
   <h1>Model Studio</h1>
-  <p>Step 10: wall colours and finishes.</p>
+  <p>Step 11: save and load your project.</p>
 
   <div class="box">
     <p><b>Choose a PDF, PNG or JPG floor plan:</b></p>
     <input type="file" id="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/*">
     <p id="msg">No drawing chosen yet.</p>
     <p id="err"></p>
+
+    <div class="row">
+      <button id="bSaveProj">Save project</button>
+      <label>Load project: <input type="file" id="projFile"></label>
+    </div>
 
     <div id="pager" class="hidden">
       <button id="prev">&lt; Prev page</button>
@@ -193,6 +198,8 @@
     var bPaint = document.getElementById("bPaint");
     var bFloorSet = document.getElementById("bFloorSet");
     var wallColor = document.getElementById("wallColor");
+    var bSaveProj = document.getElementById("bSaveProj");
+    var projFile = document.getElementById("projFile");
 
     var MAX_SIZE = 2400;
     var pdfDoc = null;
@@ -1243,6 +1250,158 @@
       } catch (e) {
         showError("Could not make the OBJ file: " + e.message);
       }
+    });
+
+    // ---------- save and load project ----------
+    function projectName() {
+      var baseName = String(fileName || "model").replace(/\.[^.]*$/, "").replace(/[^A-Za-z0-9_-]+/g, "-");
+      if (!baseName) { baseName = "model"; }
+      return baseName + "-project.json";
+    }
+    function copyPoints(list) {
+      return list.map(function (q) { return { x: q.x, y: q.y }; });
+    }
+    function saveProject() {
+      clearError();
+      if (!hasDrawing) { showError("Choose a drawing first."); return; }
+      var data;
+      try {
+        data = {
+          app: "ModelStudio",
+          version: 1,
+          fileName: fileName,
+          scaleMmPerPx: mmPerPx,
+          wallThickness: readNumber(wallThick),
+          wallHeight: readNumber(wallHeight),
+          width: base.width,
+          height: base.height,
+          image: base.toDataURL("image/png"),
+          walls: walls.map(function (w) {
+            return { x1: w.x1, y1: w.y1, x2: w.x2, y2: w.y2, color: w.color || null };
+          }),
+          openings: openings.map(function (o) {
+            return { wall: walls.indexOf(o.wall), cpx: o.cpx, w: o.w, h: o.h, sill: o.sill, type: o.type };
+          }),
+          rooms: rooms.map(function (rm) {
+            return {
+              name: rm.name, color: rm.color, areaPx: rm.areaPx,
+              label: { x: rm.label.x, y: rm.label.y },
+              outer: copyPoints(rm.outer), holes: rm.holes.map(copyPoints)
+            };
+          })
+        };
+        saveBlob(new Blob([JSON.stringify(data)], { type: "application/octet-stream" }), projectName());
+      } catch (e) {
+        showError("Could not save the project: " + e.message);
+      }
+    }
+    function isNum(v) { return typeof v === "number" && isFinite(v); }
+    function cleanPoints(list) {
+      if (!Array.isArray(list) || list.length < 3) { return null; }
+      var out = [];
+      for (var n = 0; n < list.length; n++) {
+        if (!list[n] || !isNum(list[n].x) || !isNum(list[n].y)) { return null; }
+        out.push({ x: list[n].x, y: list[n].y });
+      }
+      return out;
+    }
+    // Checks the project data and turns it into clean lists. Returns { error } or { walls, openings, rooms }.
+    function readProjectData(data) {
+      if (!data || data.app !== "ModelStudio" || !Array.isArray(data.walls)) {
+        return { error: "This is not a Model Studio project file." };
+      }
+      if (typeof data.image !== "string" || data.image.indexOf("data:image/") !== 0) {
+        return { error: "This project file has no drawing inside it." };
+      }
+      var newWalls = [], n;
+      for (n = 0; n < data.walls.length; n++) {
+        var w = data.walls[n];
+        if (!w || !isNum(w.x1) || !isNum(w.y1) || !isNum(w.x2) || !isNum(w.y2)) {
+          return { error: "The project file is damaged (wall " + (n + 1) + ")." };
+        }
+        var nw = { x1: w.x1, y1: w.y1, x2: w.x2, y2: w.y2 };
+        if (typeof w.color === "string" && /^#[0-9a-fA-F]{6}$/.test(w.color)) { nw.color = w.color; }
+        newWalls.push(nw);
+      }
+      var newOpenings = [];
+      var rawOpen = Array.isArray(data.openings) ? data.openings : [];
+      for (n = 0; n < rawOpen.length; n++) {
+        var o = rawOpen[n];
+        if (!o || !isNum(o.cpx) || !isNum(o.w) || !isNum(o.h) || !isNum(o.sill)) { continue; }
+        if (o.type !== "door" && o.type !== "window") { continue; }
+        if (!isNum(o.wall) || o.wall < 0 || o.wall >= newWalls.length) { continue; }
+        newOpenings.push({ wall: newWalls[o.wall], cpx: o.cpx, w: o.w, h: o.h, sill: o.sill, type: o.type });
+      }
+      var newRooms = [];
+      var rawRooms = Array.isArray(data.rooms) ? data.rooms : [];
+      for (n = 0; n < rawRooms.length; n++) {
+        var rm = rawRooms[n];
+        if (!rm) { continue; }
+        var outer = cleanPoints(rm.outer);
+        if (!outer || !isNum(rm.areaPx) || !rm.label || !isNum(rm.label.x) || !isNum(rm.label.y)) { continue; }
+        var holes = [];
+        var rawHoles = Array.isArray(rm.holes) ? rm.holes : [];
+        for (var hI = 0; hI < rawHoles.length; hI++) {
+          var hp = cleanPoints(rawHoles[hI]);
+          if (hp) { holes.push(hp); }
+        }
+        var color = (typeof rm.color === "string" && /^#[0-9a-fA-F]{6}$/.test(rm.color)) ? rm.color : "#c8a272";
+        newRooms.push({
+          name: String(rm.name || "Room").slice(0, 30), color: color, areaPx: rm.areaPx,
+          label: { x: rm.label.x, y: rm.label.y }, outer: outer, holes: holes
+        });
+      }
+      return { walls: newWalls, openings: newOpenings, rooms: newRooms };
+    }
+    function loadProjectData(data) {
+      var parsed = readProjectData(data);
+      if (parsed.error) { showError(parsed.error); return; }
+      var img = new Image();
+      img.onload = function () {
+        if (is3D) { show2D(); }
+        pdfDoc = null;
+        pager.className = "hidden";
+        var w = isNum(data.width) && data.width > 0 ? Math.round(data.width) : img.width;
+        var h = isNum(data.height) && data.height > 0 ? Math.round(data.height) : img.height;
+        setCanvasSize(w, h);
+        bctx.fillStyle = "#ffffff";
+        bctx.fillRect(0, 0, base.width, base.height);
+        bctx.drawImage(img, 0, 0, base.width, base.height);
+        hasDrawing = true;
+        resetTools();
+        fileName = typeof data.fileName === "string" && data.fileName ? data.fileName : "model";
+        if (isNum(data.scaleMmPerPx) && data.scaleMmPerPx > 0) {
+          mmPerPx = data.scaleMmPerPx;
+          scaleInfo.textContent = "Scale set: 1 pixel = " + mmPerPx.toFixed(2) + " mm";
+        }
+        if (isNum(data.wallThickness) && data.wallThickness > 0) { wallThick.value = String(data.wallThickness); }
+        if (isNum(data.wallHeight) && data.wallHeight > 0) { wallHeight.value = String(data.wallHeight); }
+        walls = parsed.walls;
+        openings = parsed.openings;
+        rooms = parsed.rooms;
+        roomName.value = "Room " + (rooms.length + 1);
+        msg.textContent = fileName + " - project loaded";
+        clearError();
+        redrawOverlay();
+        result.textContent = "Project loaded: " + walls.length + " walls, " + openings.length + " openings, " + rooms.length + " rooms.";
+      };
+      img.onerror = function () { showError("Could not read the drawing inside this project file."); };
+      img.src = data.image;
+    }
+    bSaveProj.addEventListener("click", saveProject);
+    projFile.addEventListener("change", function () {
+      clearError();
+      var f = projFile.files && projFile.files[0];
+      if (!f) { return; }
+      var reader = new FileReader();
+      reader.onload = function () {
+        var data;
+        try { data = JSON.parse(String(reader.result)); }
+        catch (e) { showError("This is not a Model Studio project file."); return; }
+        loadProjectData(data);
+      };
+      reader.onerror = function () { showError("Could not read the project file."); };
+      reader.readAsText(f);
     });
 
     // ---------- images ----------

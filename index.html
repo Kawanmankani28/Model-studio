@@ -31,7 +31,7 @@
 </head>
 <body>
   <h1>Model Studio</h1>
-  <p>Step 9: rooms and floors.</p>
+  <p>Step 10: wall colours and finishes.</p>
 
   <div class="box">
     <p><b>Choose a PDF, PNG or JPG floor plan:</b></p>
@@ -95,6 +95,26 @@
       </label>
     </div>
     <p id="roomInfo">Rooms: 0</p>
+
+    <div>
+      <button id="bPaint">Paint wall</button>
+      <button id="bPaintAll">Paint all walls</button>
+      <button id="bFloorSet">Change floor</button>
+    </div>
+    <div class="row">
+      <label>Wall colour:
+        <select id="wallColor" style="font-size:18px;padding:6px">
+          <option value="#b9a994">Tan</option>
+          <option value="#f2f2f2">White</option>
+          <option value="#e8dcc0">Cream</option>
+          <option value="#b8bcc2">Light grey</option>
+          <option value="#9db8d6">Light blue</option>
+          <option value="#a3b899">Sage green</option>
+          <option value="#c4724e">Terracotta</option>
+          <option value="#5b5f66">Charcoal</option>
+        </select>
+      </label>
+    </div>
 
     <p id="hint"></p>
     <p id="scaleInfo">Scale not set yet.</p>
@@ -170,6 +190,9 @@
     var roomName = document.getElementById("roomName");
     var roomColor = document.getElementById("roomColor");
     var roomInfo = document.getElementById("roomInfo");
+    var bPaint = document.getElementById("bPaint");
+    var bFloorSet = document.getElementById("bFloorSet");
+    var wallColor = document.getElementById("wallColor");
 
     var MAX_SIZE = 2400;
     var pdfDoc = null;
@@ -231,8 +254,11 @@
         octx.beginPath();
         traceLoop(rooms[i].outer);
         for (var hh = 0; hh < rooms[i].holes.length; hh++) { traceLoop(rooms[i].holes[hh]); }
-        octx.fillStyle = "rgba(34,197,94,0.28)";
+        octx.fillStyle = hexToRgba(rooms[i].color, 0.5);
         octx.fill("evenodd");
+        octx.lineWidth = Math.max(2, r / 3);
+        octx.strokeStyle = "#16a34a";
+        octx.stroke();
       }
       if (walls.length > 0) {
         octx.lineCap = "butt";
@@ -252,6 +278,16 @@
           octx.beginPath();
           octx.arc(walls[i].x2, walls[i].y2, r / 2, 0, Math.PI * 2);
           octx.fill();
+        }
+        octx.lineWidth = Math.max(3, thicknessPx() * 0.45);
+        for (i = 0; i < walls.length; i++) {
+          if (walls[i].color) {
+            octx.strokeStyle = walls[i].color;
+            octx.beginPath();
+            octx.moveTo(walls[i].x1, walls[i].y1);
+            octx.lineTo(walls[i].x2, walls[i].y2);
+            octx.stroke();
+          }
         }
       }
       if (openings.length > 0 && mmPerPx !== null) {
@@ -311,6 +347,11 @@
         octx.textBaseline = "alphabetic";
       }
       updateWallInfo();
+    }
+    function hexToRgba(hex, a) {
+      var v = parseInt(String(hex).replace("#", ""), 16);
+      if (isNaN(v)) { v = 0x22c55e; }
+      return "rgba(" + ((v >> 16) & 255) + "," + ((v >> 8) & 255) + "," + (v & 255) + "," + a + ")";
     }
     function traceLoop(loop) {
       for (var n = 0; n < loop.length; n++) {
@@ -399,7 +440,13 @@
       bDoor.className = (m === "door") ? "on" : "";
       bWindow.className = (m === "window") ? "on" : "";
       bRoom.className = (m === "room") ? "on" : "";
-      if (m === "room") {
+      bPaint.className = (m === "paint") ? "on" : "";
+      bFloorSet.className = (m === "floor") ? "on" : "";
+      if (m === "paint") {
+        hint.textContent = "Pick a wall colour, then tap a wall to paint it.";
+      } else if (m === "floor") {
+        hint.textContent = "Pick a floor above, then tap inside a room to change its floor.";
+      } else if (m === "room") {
         hint.textContent = "Tap inside a closed room. Type a name and pick a floor first.";
       } else if (m === "door") {
         hint.textContent = "Tap on a wall to place a door. You can change the size boxes first.";
@@ -435,6 +482,14 @@
       }
       if (mode === "room") {
         placeRoom({ x: x, y: y });
+        return;
+      }
+      if (mode === "paint") {
+        paintWall({ x: x, y: y });
+        return;
+      }
+      if (mode === "floor") {
+        changeFloor({ x: x, y: y });
         return;
       }
       if (mode === "wall") {
@@ -736,6 +791,47 @@
       setMode("room");
     }
     bRoom.addEventListener("click", startRoomMode);
+    // ---------- finishes ----------
+    function paintWall(p) {
+      clearError();
+      var hit = nearestWall(p, walls, thicknessPx() / 2 + 14 / zoom);
+      if (!hit) { showError("Tap closer to a wall."); return; }
+      hit.wall.color = wallColor.value;
+      redrawOverlay();
+    }
+    function changeFloor(p) {
+      clearError();
+      for (var n = 0; n < rooms.length; n++) {
+        if (pointInRoom(rooms[n], p)) {
+          rooms[n].color = roomColor.value;
+          redrawOverlay();
+          result.textContent = "Floor of " + rooms[n].name + " changed.";
+          return;
+        }
+      }
+      showError("Tap inside a room that you already added.");
+    }
+    function startPaintMode() {
+      if (!hasDrawing) { showError("Choose a drawing first."); return; }
+      if (mmPerPx === null) { showError("Set the scale first (tap Set scale)."); return; }
+      if (walls.length === 0) { showError("Draw some walls first."); return; }
+      clearError();
+      setMode("paint");
+    }
+    function startFloorMode() {
+      if (!hasDrawing) { showError("Choose a drawing first."); return; }
+      if (rooms.length === 0) { showError("Add a room first (tap Add room)."); return; }
+      clearError();
+      setMode("floor");
+    }
+    bPaint.addEventListener("click", startPaintMode);
+    bFloorSet.addEventListener("click", startFloorMode);
+    document.getElementById("bPaintAll").addEventListener("click", function () {
+      if (walls.length === 0) { showError("Draw some walls first."); return; }
+      clearError();
+      for (var n = 0; n < walls.length; n++) { walls[n].color = wallColor.value; }
+      redrawOverlay();
+    });
     document.getElementById("bUndoRoom").addEventListener("click", function () {
       rooms.pop();
       redrawOverlay();
@@ -834,8 +930,8 @@
       view3d.appendChild(renderer.domElement);
       scene = new THREE.Scene();
       camera = new THREE.PerspectiveCamera(45, 1, 0.1, 1000);
-      scene.add(new THREE.HemisphereLight(0xffffff, 0x8899aa, 0.9));
-      var sun = new THREE.DirectionalLight(0xffffff, 0.8);
+      scene.add(new THREE.HemisphereLight(0xffffff, 0x8899aa, 0.8));
+      var sun = new THREE.DirectionalLight(0xffffff, 0.35);
       sun.position.set(10, 20, 8);
       scene.add(sun);
       controls = new THREE.OrbitControls(camera, renderer.domElement);
@@ -890,6 +986,7 @@
         var e1 = endIsConnected(i, 1, wallList, 2) ? t / 2 : 0;
         var e2 = endIsConnected(i, 2, wallList, 2) ? t / 2 : 0;
         var rotY = -Math.atan2(dz, dx);
+        var wc = wallList[i].color;
         var ops = [];
         for (var q = 0; q < openingList.length; q++) {
           var o = openingList[q];
@@ -907,7 +1004,7 @@
           if (s1 - s0 < 0.001 || y1 - y0 < 0.001) { return; }
           var sc = (s0 + s1) / 2;
           pieces.push({
-            kind: kind, length: s1 - s0, height: y1 - y0, thickness: thick,
+            kind: kind, color: wc, length: s1 - s0, height: y1 - y0, thickness: thick,
             cx: x1 + ux * sc, cy: (y0 + y1) / 2, cz: z1 + uz * sc, rotY: rotY
           });
         };
@@ -982,14 +1079,21 @@
       if (!(h > 0)) { h = 3; }
       clearModel();
       var pieces = computeWallPieces(walls, openings, k, t, h);
-      var wallMat = new THREE.MeshLambertMaterial({ color: 0xb9a994 });
+      var wallMats = {};
+      function matForWall(c) {
+        var key = c || "default";
+        if (!wallMats[key]) {
+          wallMats[key] = new THREE.MeshLambertMaterial({ color: c ? parseInt(String(c).replace("#", ""), 16) : 0xb9a994 });
+        }
+        return wallMats[key];
+      }
       var doorMat = new THREE.MeshLambertMaterial({ color: 0x8b5a2b });
       var glassMat = new THREE.MeshLambertMaterial({ color: 0x9ad0ff, transparent: true, opacity: 0.45 });
       var edgeMat = new THREE.LineBasicMaterial({ color: 0x2b2b2b });
       for (var i = 0; i < pieces.length; i++) {
         var b = pieces[i];
         var geo = new THREE.BoxGeometry(b.length, b.height, b.thickness);
-        var mat = b.kind === "door" ? doorMat : (b.kind === "window" ? glassMat : wallMat);
+        var mat = b.kind === "door" ? doorMat : (b.kind === "window" ? glassMat : matForWall(b.color));
         var mesh = new THREE.Mesh(geo, mat);
         mesh.position.set(b.cx, b.cy, b.cz);
         mesh.rotation.y = b.rotY;

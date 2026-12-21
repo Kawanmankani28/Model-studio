@@ -31,7 +31,7 @@
 </head>
 <body>
   <h1>Model Studio</h1>
-  <p>Step 11: save and load your project.</p>
+  <p>Step 12: IFC export for BIM.</p>
 
   <div class="box">
     <p><b>Choose a PDF, PNG or JPG floor plan:</b></p>
@@ -146,6 +146,7 @@
       <button id="bReset3d">Reset view</button>
       <button id="bGlb">Download .glb</button>
       <button id="bObj">Download .obj</button>
+      <button id="bIfc">Download .ifc</button>
     </div>
     <p id="help3d" class="hidden">One finger: turn. Two fingers: zoom and move.</p>
     <div id="view3d" class="hidden"></div>
@@ -1250,6 +1251,208 @@
       } catch (e) {
         showError("Could not make the OBJ file: " + e.message);
       }
+    });
+
+    // ---------- IFC export (BIM) ----------
+    var IFC_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+    function newGuid() {
+      var bytes = new Uint8Array(16);
+      if (window.crypto && window.crypto.getRandomValues) { window.crypto.getRandomValues(bytes); }
+      else { for (var i = 0; i < 16; i++) { bytes[i] = Math.floor(Math.random() * 256); } }
+      var bits = "";
+      for (var j = 0; j < 16; j++) { bits += ("00000000" + bytes[j].toString(2)).slice(-8); }
+      var out = IFC_CHARS.charAt(parseInt(bits.slice(0, 2), 2));
+      for (var q = 2; q < 128; q += 6) { out += IFC_CHARS.charAt(parseInt(bits.slice(q, q + 6), 2)); }
+      return out;
+    }
+    function ifcNum(v) {
+      if (!isFinite(v) || Math.abs(v) < 1e-9) { v = 0; }
+      return v.toFixed(5);
+    }
+    function ifcStr(text) {
+      return "'" + String(text).replace(/[^\x20-\x7e]/g, "").replace(/\\/g, "\\\\").replace(/'/g, "''") + "'";
+    }
+    // Writes an IFC4 text file. d = { walls, openings, rooms, k, t, h, name, ceilings }. All lengths in metres.
+    function buildIfcText(d) {
+      var lines = [], idc = 0, k = d.k, t = d.t, h = d.h;
+      function add(body) { idc++; lines.push("#" + idc + "=" + body + ";"); return "#" + idc; }
+      function g() { return "'" + newGuid() + "'"; }
+      function pt2(x, y) { return add("IFCCARTESIANPOINT((" + ifcNum(x) + "," + ifcNum(y) + "))"); }
+      function pt3(x, y, z) { return add("IFCCARTESIANPOINT((" + ifcNum(x) + "," + ifcNum(y) + "," + ifcNum(z) + "))"); }
+      function dir3(x, y, z) { return add("IFCDIRECTION((" + ifcNum(x) + "," + ifcNum(y) + "," + ifcNum(z) + "))"); }
+      function ax3(loc, axis, ref) { return add("IFCAXIS2PLACEMENT3D(" + loc + "," + (axis || "$") + "," + (ref || "$") + ")"); }
+      function place(rel, ax) { return add("IFCLOCALPLACEMENT(" + (rel || "$") + "," + ax + ")"); }
+
+      var person = add("IFCPERSON($,'User',$,$,$,$,$,$)");
+      var org = add("IFCORGANIZATION($,'Model Studio',$,$,$)");
+      var pao = add("IFCPERSONANDORGANIZATION(" + person + "," + org + ",$)");
+      var app = add("IFCAPPLICATION(" + org + ",'1.0','Model Studio','ModelStudio')");
+      var owner = add("IFCOWNERHISTORY(" + pao + "," + app + ",$,.ADDED.,$,$,$," + Math.floor(Date.now() / 1000) + ")");
+      var uLen = add("IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.)");
+      var uArea = add("IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.)");
+      var uVol = add("IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.)");
+      var uAng = add("IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.)");
+      var units = add("IFCUNITASSIGNMENT((" + uLen + "," + uArea + "," + uVol + "," + uAng + "))");
+      var origin = pt3(0, 0, 0);
+      var dirZ = dir3(0, 0, 1);
+      var dirX = dir3(1, 0, 0);
+      var wcs = ax3(origin, dirZ, dirX);
+      var ctx = add("IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05," + wcs + ",$)");
+      var body = add("IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Body','Model',*,*,*,*," + ctx + ",$,.MODEL_VIEW.,$)");
+      var project = add("IFCPROJECT(" + g() + "," + owner + "," + ifcStr(d.name) + ",$,$,$,$,(" + ctx + ")," + units + ")");
+      var sitePl = place(null, wcs);
+      var site = add("IFCSITE(" + g() + "," + owner + ",'Site',$,$," + sitePl + ",$,$,.ELEMENT.,$,$,$,$,$)");
+      var bldPl = place(sitePl, wcs);
+      var building = add("IFCBUILDING(" + g() + "," + owner + ",'Building',$,$," + bldPl + ",$,$,.ELEMENT.,$,$,$)");
+      var storeyPl = place(bldPl, wcs);
+      var storey = add("IFCBUILDINGSTOREY(" + g() + "," + owner + ",'Ground floor',$,$," + storeyPl + ",$,$,.ELEMENT.,0.)");
+      add("IFCRELAGGREGATES(" + g() + "," + owner + ",$,$," + project + ",(" + site + "))");
+      add("IFCRELAGGREGATES(" + g() + "," + owner + ",$,$," + site + ",(" + building + "))");
+      add("IFCRELAGGREGATES(" + g() + "," + owner + ",$,$," + building + ",(" + storey + "))");
+
+      var styleCache = {};
+      function styleFor(hex, transparency) {
+        var key = hex + "|" + transparency;
+        if (!styleCache[key]) {
+          var v = parseInt(String(hex).replace("#", ""), 16);
+          var col = add("IFCCOLOURRGB($," + ifcNum(((v >> 16) & 255) / 255) + "," + ifcNum(((v >> 8) & 255) / 255) + "," + ifcNum((v & 255) / 255) + ")");
+          var rend = add("IFCSURFACESTYLERENDERING(" + col + "," + ifcNum(transparency) + ",$,$,$,$,$,$,.NOTDEFINED.)");
+          styleCache[key] = add("IFCSURFACESTYLE($,.BOTH.,(" + rend + "))");
+        }
+        return styleCache[key];
+      }
+      function solid(profile, posAx, depth, hex, transparency) {
+        var sol = add("IFCEXTRUDEDAREASOLID(" + profile + "," + posAx + "," + dirZ + "," + ifcNum(depth) + ")");
+        if (hex) { add("IFCSTYLEDITEM(" + sol + ",(" + styleFor(hex, transparency || 0) + "),$)"); }
+        return sol;
+      }
+      function shapeOf(sol) {
+        var rep = add("IFCSHAPEREPRESENTATION(" + body + ",'Body','SweptSolid',(" + sol + "))");
+        return add("IFCPRODUCTDEFINITIONSHAPE($,$,(" + rep + "))");
+      }
+      function rectProfile(xdim, ydim, cx, cy) {
+        var pos = add("IFCAXIS2PLACEMENT2D(" + pt2(cx, cy) + ",$)");
+        return add("IFCRECTANGLEPROFILEDEF(.AREA.,$," + pos + "," + ifcNum(xdim) + "," + ifcNum(ydim) + ")");
+      }
+      function polyProfile(outerPx, holesPx) {
+        var poly = function (list, wantCcw) {
+          var pts = list.map(function (q) { return { x: q.x * k, y: -q.y * k }; });
+          var a = 0;
+          for (var n = 0; n < pts.length; n++) {
+            var p1 = pts[n], p2 = pts[(n + 1) % pts.length];
+            a += p1.x * p2.y - p2.x * p1.y;
+          }
+          if ((a > 0) !== wantCcw) { pts.reverse(); }
+          var refs = pts.map(function (q) { return pt2(q.x, q.y); });
+          refs.push(refs[0]);
+          return add("IFCPOLYLINE((" + refs.join(",") + "))");
+        };
+        var outer = poly(outerPx, true);
+        if (holesPx.length === 0) { return add("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$," + outer + ")"); }
+        var inner = holesPx.map(function (hl) { return poly(hl, false); });
+        return add("IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$," + outer + ",(" + inner.join(",") + "))");
+      }
+
+      var contained = [], wallNo = 0, openNo = 0, doorNo = 0, windowNo = 0;
+      for (var i = 0; i < d.walls.length; i++) {
+        var w = d.walls[i];
+        var x1 = w.x1 * k, y1 = -w.y1 * k, x2 = w.x2 * k, y2 = -w.y2 * k;
+        var dx = x2 - x1, dy = y2 - y1;
+        var len = Math.sqrt(dx * dx + dy * dy);
+        if (len < 0.01) { continue; }
+        var e1 = endIsConnected(i, 1, d.walls, 2) ? t / 2 : 0;
+        var e2 = endIsConnected(i, 2, d.walls, 2) ? t / 2 : 0;
+        var wpl = place(storeyPl, ax3(pt3(x1, y1, 0), dirZ, dir3(dx / len, dy / len, 0)));
+        var wprof = rectProfile(len + e1 + e2, t, (len + e2 - e1) / 2, 0);
+        var wsol = solid(wprof, wcs, h, w.color || "#b9a994", 0);
+        wallNo++;
+        var wall = add("IFCWALL(" + g() + "," + owner + ",'Wall " + wallNo + "',$,$," + wpl + "," + shapeOf(wsol) + ",$,.STANDARD.)");
+        contained.push(wall);
+        for (var q = 0; q < d.openings.length; q++) {
+          var o = d.openings[q];
+          if (o.wall !== w) { continue; }
+          var c = o.cpx * k;
+          var a = Math.max(0, c - o.w / 2), b = Math.min(len, c + o.w / 2);
+          if (b - a < 0.05) { continue; }
+          var sill = Math.max(0, o.sill);
+          var top = Math.min(h, sill + o.h);
+          if (top - sill < 0.05) { continue; }
+          var ow = b - a, oh = top - sill;
+          openNo++;
+          var opPl = place(wpl, ax3(pt3(a, 0, sill), null, null));
+          var opSol = solid(rectProfile(ow, t + 0.2, ow / 2, 0), wcs, oh, null, 0);
+          var opening = add("IFCOPENINGELEMENT(" + g() + "," + owner + ",'Opening " + openNo + "',$,$," + opPl + "," + shapeOf(opSol) + ",$,.OPENING.)");
+          add("IFCRELVOIDSELEMENT(" + g() + "," + owner + ",$,$," + wall + "," + opening + ")");
+          var fPl = place(wpl, ax3(pt3(a, 0, sill), null, null));
+          var isDoor = o.type === "door";
+          var fSol = solid(rectProfile(ow, isDoor ? 0.05 : 0.02, ow / 2, 0), wcs, oh, isDoor ? "#8b5a2b" : "#9ad0ff", isDoor ? 0 : 0.55);
+          var fill;
+          if (isDoor) {
+            doorNo++;
+            fill = add("IFCDOOR(" + g() + "," + owner + ",'Door " + doorNo + "',$,$," + fPl + "," + shapeOf(fSol) + ",$," + ifcNum(oh) + "," + ifcNum(ow) + ",.DOOR.,.NOTDEFINED.,$)");
+          } else {
+            windowNo++;
+            fill = add("IFCWINDOW(" + g() + "," + owner + ",'Window " + windowNo + "',$,$," + fPl + "," + shapeOf(fSol) + ",$," + ifcNum(oh) + "," + ifcNum(ow) + ",.WINDOW.,.NOTDEFINED.,$)");
+          }
+          add("IFCRELFILLSELEMENT(" + g() + "," + owner + ",$,$," + opening + "," + fill + ")");
+          contained.push(fill);
+        }
+      }
+      var spaces = [];
+      var idPl = place(storeyPl, wcs);
+      for (var r = 0; r < d.rooms.length; r++) {
+        var rm = d.rooms[r];
+        var rname = ifcStr(rm.name);
+        var prof = polyProfile(rm.outer, rm.holes);
+        var slabSol = solid(prof, ax3(pt3(0, 0, -0.1), null, null), 0.1, rm.color, 0);
+        var slab = add("IFCSLAB(" + g() + "," + owner + "," + ifcStr("Floor " + rm.name) + ",$,$," + idPl + "," + shapeOf(slabSol) + ",$,.FLOOR.)");
+        contained.push(slab);
+        var spSol = solid(prof, wcs, h, null, 0);
+        var space = add("IFCSPACE(" + g() + "," + owner + "," + rname + ",$,$," + idPl + "," + shapeOf(spSol) + "," + rname + ",.ELEMENT.,.INTERNAL.,$)");
+        spaces.push(space);
+        var qa = add("IFCQUANTITYAREA('NetFloorArea',$,$," + ifcNum(rm.areaM2) + ",$)");
+        var qs = add("IFCELEMENTQUANTITY(" + g() + "," + owner + ",'Qto_SpaceBaseQuantities',$,$,(" + qa + "))");
+        add("IFCRELDEFINESBYPROPERTIES(" + g() + "," + owner + ",$,$,(" + space + ")," + qs + ")");
+        if (d.ceilings) {
+          var cSol = solid(prof, ax3(pt3(0, 0, h - 0.02), null, null), 0.02, "#f3f0ea", 0);
+          var cov = add("IFCCOVERING(" + g() + "," + owner + "," + ifcStr("Ceiling " + rm.name) + ",$,$," + idPl + "," + shapeOf(cSol) + ",$,.CEILING.)");
+          contained.push(cov);
+        }
+      }
+      add("IFCRELCONTAINEDINSPATIALSTRUCTURE(" + g() + "," + owner + ",$,$,(" + contained.join(",") + ")," + storey + ")");
+      if (spaces.length > 0) {
+        add("IFCRELAGGREGATES(" + g() + "," + owner + ",$,$," + storey + ",(" + spaces.join(",") + "))");
+      }
+      var stamp = new Date().toISOString().slice(0, 19);
+      return "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\n" +
+        "FILE_NAME(" + ifcStr(d.name + ".ifc") + ",'" + stamp + "',('Model Studio'),('Model Studio'),'Model Studio','Model Studio','');\n" +
+        "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n" + lines.join("\n") + "\nENDSEC;\nEND-ISO-10303-21;\n";
+    }
+    document.getElementById("bIfc").addEventListener("click", function () {
+      clearError();
+      if (!hasDrawing || mmPerPx === null || walls.length === 0) {
+        showError("Set the scale and draw some walls first.");
+        return;
+      }
+      var t = readNumber(wallThick);
+      if (!(t > 0)) { t = 0.2; }
+      var h = readNumber(wallHeight);
+      if (!(h > 0)) { h = 3; }
+      var text;
+      try {
+        text = buildIfcText({
+          walls: walls, openings: openings, k: mmPerPx / 1000, t: t, h: h,
+          name: String(fileName || "model").replace(/\.[^.]*$/, "").replace(/[^A-Za-z0-9 _-]+/g, " ").replace(/^\s+|\s+$/g, "") || "Model",
+          ceilings: showCeil.checked,
+          rooms: rooms.map(function (rm) {
+            return { name: rm.name, color: rm.color, outer: rm.outer, holes: rm.holes, areaM2: roomAreaM2(rm) };
+          })
+        });
+      } catch (e) {
+        showError("Could not make the IFC file: " + e.message);
+        return;
+      }
+      saveBlob(new Blob([text], { type: "application/octet-stream" }), exportName("ifc"));
     });
 
     // ---------- save and load project ----------

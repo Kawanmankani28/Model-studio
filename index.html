@@ -31,7 +31,7 @@
 </head>
 <body>
   <h1>Model Studio</h1>
-  <p>Step 15: auto-find walls.</p>
+  <p>Step 16: edit single walls.</p>
 
   <div class="box">
     <p><b>Choose a PDF, PNG, JPG or DXF floor plan:</b></p>
@@ -93,6 +93,14 @@
       <button id="bEnd">End chain</button>
       <button id="bUndo">Undo</button>
       <button id="bClear">Clear walls</button>
+      <button id="bEdit">Edit walls</button>
+    </div>
+    <div id="editBox" class="hidden">
+      <p id="editInfo"></p>
+      <button id="bWallDel">Delete wall</button>
+      <button id="bMoveA">Move start</button>
+      <button id="bMoveB">Move end</button>
+      <button id="bEditDone">Done</button>
     </div>
     <div class="row">
       <b>Auto-find walls</b> (for plans with thick, solid dark walls)
@@ -236,6 +244,9 @@
     var roomColor = document.getElementById("roomColor");
     var roomInfo = document.getElementById("roomInfo");
     var bPaint = document.getElementById("bPaint");
+    var bEdit = document.getElementById("bEdit");
+    var editBox = document.getElementById("editBox");
+    var editInfo = document.getElementById("editInfo");
     var bFloorSet = document.getElementById("bFloorSet");
     var wallColor = document.getElementById("wallColor");
     var bSaveProj = document.getElementById("bSaveProj");
@@ -255,6 +266,8 @@
     var chainStart = null;
     var openings = [];
     var rooms = [];
+    var selWall = null;
+    var moveEnd = 0;
 
     function showError(t) { err.textContent = t; }
     function clearError() { err.textContent = ""; }
@@ -393,6 +406,25 @@
         octx.textAlign = "left";
         octx.textBaseline = "alphabetic";
       }
+      if (selWall && walls.indexOf(selWall) < 0) { selWall = null; moveEnd = 0; }
+      if (selWall) {
+        octx.lineCap = "butt";
+        octx.lineWidth = thicknessPx() + 6;
+        octx.strokeStyle = "rgba(249,115,22,0.75)";
+        octx.beginPath();
+        octx.moveTo(selWall.x1, selWall.y1);
+        octx.lineTo(selWall.x2, selWall.y2);
+        octx.stroke();
+        octx.fillStyle = moveEnd === 1 ? "#e11d48" : "#16a34a";
+        octx.beginPath();
+        octx.arc(selWall.x1, selWall.y1, moveEnd === 1 ? r : r * 0.7, 0, Math.PI * 2);
+        octx.fill();
+        octx.fillStyle = moveEnd === 2 ? "#e11d48" : "#7c3aed";
+        octx.beginPath();
+        octx.arc(selWall.x2, selWall.y2, moveEnd === 2 ? r : r * 0.7, 0, Math.PI * 2);
+        octx.fill();
+      }
+      updateEditBox();
       updateWallInfo();
     }
     function hexToRgba(hex, a) {
@@ -478,6 +510,7 @@
       mode = m;
       points = [];
       chainStart = null;
+      if (m !== "edit") { selWall = null; moveEnd = 0; }
       redrawOverlay();
       scaleForm.className = "hidden";
       result.textContent = "";
@@ -489,7 +522,10 @@
       bRoom.className = (m === "room") ? "on" : "";
       bPaint.className = (m === "paint") ? "on" : "";
       bFloorSet.className = (m === "floor") ? "on" : "";
-      if (m === "paint") {
+      bEdit.className = (m === "edit") ? "on" : "";
+      if (m === "edit") {
+        hint.textContent = "Tap a wall to select it. Then delete it or move one of its ends.";
+      } else if (m === "paint") {
         hint.textContent = "Pick a wall colour, then tap a wall to paint it.";
       } else if (m === "floor") {
         hint.textContent = "Pick a floor above, then tap inside a room to change its floor.";
@@ -529,6 +565,10 @@
       }
       if (mode === "room") {
         placeRoom({ x: x, y: y });
+        return;
+      }
+      if (mode === "edit") {
+        editTap({ x: x, y: y });
         return;
       }
       if (mode === "paint") {
@@ -1714,6 +1754,83 @@
       if (pdfDoc && pageNum < pdfDoc.numPages) { pageNum++; renderPdfPage(); }
     });
 
+
+
+    // ---------- edit single walls ----------
+    function updateEditBox() {
+      if (mode !== "edit") { editBox.className = "hidden"; return; }
+      editBox.className = "";
+      if (!selWall) { editInfo.textContent = "No wall selected. Tap a wall."; return; }
+      var len = dist({ x: selWall.x1, y: selWall.y1 }, { x: selWall.x2, y: selWall.y2 });
+      var t = "Selected wall";
+      if (mmPerPx !== null) { t += ": " + (len * mmPerPx / 1000).toFixed(2) + " m long"; }
+      t += ". Green dot = start, purple dot = end.";
+      if (moveEnd === 1) { t = "Tap the new place for the START (red dot)."; }
+      if (moveEnd === 2) { t = "Tap the new place for the END (red dot)."; }
+      editInfo.textContent = t;
+    }
+    function editTap(p) {
+      clearError();
+      if (selWall && moveEnd) {
+        var other = moveEnd === 1 ? { x: selWall.x2, y: selWall.y2 } : { x: selWall.x1, y: selWall.y1 };
+        var others = walls.filter(function (w) { return w !== selWall; });
+        var np = nextWallPoint(p, other, others, 16 / zoom, orthoBox.checked);
+        if (dist(np, other) < 3) { showError("That is too close to the other end of the wall."); return; }
+        if (moveEnd === 1) { selWall.x1 = np.x; selWall.y1 = np.y; }
+        else { selWall.x2 = np.x; selWall.y2 = np.y; }
+        moveEnd = 0;
+        if (rooms.length > 0) { rooms = []; msg.textContent = fileName + " - rooms were cleared because a wall moved. Add them again."; }
+        redrawOverlay();
+        return;
+      }
+      var hit = nearestWall(p, walls, thicknessPx() / 2 + 14 / zoom);
+      if (!hit) { showError("Tap closer to a wall."); return; }
+      selWall = hit.wall;
+      redrawOverlay();
+    }
+    function wallHasOpenings(w) {
+      for (var i = 0; i < openings.length; i++) { if (openings[i].wall === w) { return true; } }
+      return false;
+    }
+    document.getElementById("bEdit").addEventListener("click", function () {
+      clearError();
+      if (!hasDrawing) { showError("Choose a drawing first."); return; }
+      if (walls.length === 0) { showError("Draw some walls first."); return; }
+      setMode(mode === "edit" ? "none" : "edit");
+    });
+    document.getElementById("bEditDone").addEventListener("click", function () {
+      clearError();
+      setMode("none");
+    });
+    document.getElementById("bWallDel").addEventListener("click", function () {
+      clearError();
+      if (!selWall) { showError("Tap a wall to select it first."); return; }
+      var gone = selWall;
+      var hadOpenings = wallHasOpenings(gone);
+      var hadRooms = rooms.length > 0;
+      walls = walls.filter(function (w) { return w !== gone; });
+      openings = openings.filter(function (o) { return o.wall !== gone; });
+      rooms = [];
+      selWall = null;
+      moveEnd = 0;
+      redrawOverlay();
+      var note = "Wall deleted.";
+      if (hadOpenings) { note += " Its doors and windows were removed."; }
+      if (hadRooms) { note += " Rooms were cleared. Add them again."; }
+      msg.textContent = fileName + " - " + note;
+    });
+    function startMove(which) {
+      clearError();
+      if (!selWall) { showError("Tap a wall to select it first."); return; }
+      if (wallHasOpenings(selWall)) {
+        showError("This wall has a door or window. Tap Undo opening until they are removed, then move the end.");
+        return;
+      }
+      moveEnd = which;
+      redrawOverlay();
+    }
+    document.getElementById("bMoveA").addEventListener("click", function () { startMove(1); });
+    document.getElementById("bMoveB").addEventListener("click", function () { startMove(2); });
 
     // ---------- DXF import ----------
     var dxfData = null;
